@@ -1,0 +1,1497 @@
+diff -ruN a/Include/internal/pycore_pymath.h b/Include/internal/pycore_pymath.h
+--- a/Include/internal/pycore_pymath.h	2026-10-25 12:12:00
++++ b/Include/internal/pycore_pymath.h	2026-11-25 15:00:03
+@@ -161,6 +161,43 @@
+     } while (0)
+ #endif
+ 
++#ifdef __sgi
++/* IRIX atan2() returns the right value for zeros and NaNs, but also sets errno
++   to EDOM.  Callers use errno to detect errors, and atan2() has none. */
++#include <errno.h>
++#include <math.h>
++static inline double
++sgi_atan2(double y, double x)
++{
++    int saved = errno;
++    double r = atan2(y, x);
++    errno = saved;
++    return r;
++}
++/* Object-like: also passed as a function pointer */
++#define atan2 sgi_atan2
++#endif
++
++// IRIX on MIPS: clear flush-to-zero and round to nearest
++#if defined(__sgi) && defined(__mips)
++#define HAVE_PY_SET_53BIT_PRECISION 1
++#include <sys/fpu.h>
++#define _Py_SET_53BIT_PRECISION_HEADER                                  \
++    union fpc_csr old_csr, new_csr
++#define _Py_SET_53BIT_PRECISION_START                                   \
++    do {                                                                \
++        old_csr.fc_word = get_fpc_csr();                                \
++        new_csr.fc_word = old_csr.fc_word;                              \
++        new_csr.fc_struct.flush = 0;                                    \
++        new_csr.fc_struct.rounding_mode = ROUND_TO_NEAREST;             \
++        set_fpc_csr(new_csr.fc_word);                                   \
++    } while (0)
++#define _Py_SET_53BIT_PRECISION_END                                     \
++    do {                                                                \
++        set_fpc_csr(old_csr.fc_word);                                   \
++    } while (0)
++#endif
++
+ // Default definitions are empty
+ #ifndef _Py_SET_53BIT_PRECISION_HEADER
+ #  define _Py_SET_53BIT_PRECISION_HEADER
+diff -ruN a/Include/internal/pycore_signal.h b/Include/internal/pycore_signal.h
+--- a/Include/internal/pycore_signal.h	2026-10-25 12:12:00
++++ b/Include/internal/pycore_signal.h	2026-11-26 16:27:22
+@@ -24,6 +24,8 @@
+ #  define Py_NSIG _SIG_MAXSIG
+ #elif defined(NSIG)
+ #  define Py_NSIG NSIG
++#elif defined(__sgi) && defined(SIGRTMAX)
++#  define Py_NSIG (SIGRTMAX + 1)    // IRIX: NSIG hidden by _XOPEN_SOURCE
+ #elif defined(_NSIG)
+ #  define Py_NSIG _NSIG            // BSD/SysV
+ #elif defined(_SIGMAX)
+diff -ruN a/Include/pyport.h b/Include/pyport.h
+--- a/Include/pyport.h	2026-10-25 12:12:00
++++ b/Include/pyport.h	2026-11-25 11:56:23
+@@ -78,6 +78,53 @@
+ #endif
+ 
+ 
++#if defined(__sgi)
++# include <stdint.h>
++/* Not defined by IRIX <inttypes.h>; N32: long is 32 bits, long long 64 */
++# ifndef PRId64
++#  define PRId64 "lld"
++#  define PRIi64 "lli"
++#  define PRIu64 "llu"
++#  define PRIx64 "llx"
++#  define PRIX64 "llX"
++#  define PRId32 "d"
++#  define PRIi32 "i"
++#  define PRIu32 "u"
++#  define PRIx32 "x"
++#  define PRIdPTR "ld"
++#  define PRIuPTR "lu"
++#  define PRIxPTR "lx"
++#  define PRIXPTR "lX"
++# endif
++/* In libm, but not declared by IRIX <math.h> (copysign: only in _SGIAPI mode) */
++# ifndef __cplusplus
++extern double copysign(double, double);
++extern double round(double);
++extern double log2(double);
++extern double exp2(double);
++# endif
++/* C99 math macros, missing from IRIX <math.h> in this mode.  isnan() is only
++   a function there. */
++# include <math.h>
++# ifndef NAN
++#  define NAN (__builtin_nanf(""))
++# endif
++# ifndef INFINITY
++#  define INFINITY (__builtin_inff())
++# endif
++# ifndef __cplusplus
++#  ifndef isnan
++#   define isnan(x) __builtin_isnan(x)
++#  endif
++#  ifndef isinf
++#   define isinf(x) __builtin_isinf(x)
++#  endif
++#  ifndef isfinite
++#   define isfinite(x) __builtin_isfinite(x)
++#  endif
++# endif
++#endif
++
+ /**************************************************************************
+ Symbols and macros to supply platform-independent interfaces to basic
+ C language & library operations whose spellings vary across platforms.
+diff -ruN a/Lib/compileall.py b/Lib/compileall.py
+--- a/Lib/compileall.py	2026-10-25 12:12:00
++++ b/Lib/compileall.py	2026-11-25 11:56:23
+@@ -99,7 +99,11 @@
+     if workers != 1 and ProcessPoolExecutor is not None:
+         import multiprocessing
+         if multiprocessing.get_start_method() == 'fork':
+-            mp_context = multiprocessing.get_context('forkserver')
++            try:
++                mp_context = multiprocessing.get_context('forkserver')
++            except ValueError:
++                # No fd passing over Unix sockets, e.g. on IRIX
++                mp_context = multiprocessing.get_context('spawn')
+         else:
+             mp_context = None
+         # If workers == 0, let ProcessPoolExecutor choose
+diff -ruN a/Lib/glob.py b/Lib/glob.py
+--- a/Lib/glob.py	2026-10-25 12:00:00
++++ b/Lib/glob.py	2026-11-26 22:00:00
+@@ -288,6 +288,9 @@
+ 
+ _special_parts = ('', '.', '..')
+ _dir_open_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
++if not hasattr(os, 'O_DIRECTORY'):
++    # Without O_DIRECTORY, opening a FIFO would block (e.g. IRIX).
++    _dir_open_flags |= getattr(os, 'O_NONBLOCK', 0)
+ _no_recurse_symlinks = object()
+ 
+ 
+diff -ruN a/Lib/multiprocessing/context.py b/Lib/multiprocessing/context.py
+--- a/Lib/multiprocessing/context.py	2026-11-26 13:33:35
++++ b/Lib/multiprocessing/context.py	2026-11-26 13:34:12
+@@ -277,8 +277,11 @@
+         """Returns a list of the supported start methods, default first."""
+         default = self._default_context.get_start_method()
+         start_method_names = [default]
++        # forkserver needs fd passing over Unix sockets (no SCM_RIGHTS on
++        # e.g. IRIX); leave it out when its _check_available() would fail.
+         start_method_names.extend(
+             name for name in _concrete_contexts if name != default
++            and (name != 'forkserver' or reduction.HAVE_SEND_HANDLE)
+         )
+         return start_method_names
+ 
+diff -ruN a/Lib/test/_test_multiprocessing.py b/Lib/test/_test_multiprocessing.py
+--- a/Lib/test/_test_multiprocessing.py	2026-10-25 12:00:00
++++ b/Lib/test/_test_multiprocessing.py	2026-11-26 22:00:00
+@@ -6010,6 +6010,8 @@
+     def test_mixed_startmethod(self):
+         # Fork-based locks cannot be used with spawned process
+         for process_method in ["spawn", "forkserver"]:
++            if process_method not in multiprocessing.get_all_start_methods():
++                continue
+             queue = multiprocessing.get_context("fork").Queue()
+             process_ctx = multiprocessing.get_context(process_method)
+             p = process_ctx.Process(target=close_queue, args=(queue,))
+@@ -6019,6 +6021,8 @@
+ 
+         # non-fork-based locks can be used with all other start methods
+         for queue_method in ["spawn", "forkserver"]:
++            if queue_method not in multiprocessing.get_all_start_methods():
++                continue
+             for process_method in multiprocessing.get_all_start_methods():
+                 queue = multiprocessing.get_context(queue_method).Queue()
+                 process_ctx = multiprocessing.get_context(process_method)
+diff -ruN a/Lib/test/support/pty_helper.py b/Lib/test/support/pty_helper.py
+--- a/Lib/test/support/pty_helper.py	2026-10-25 12:12:00
++++ b/Lib/test/support/pty_helper.py	2026-11-30 15:00:00
+@@ -14,6 +14,16 @@
+     pty = import_module('pty')
+     output = bytearray()
+     [master, slave] = pty.openpty()
++    if sys.platform.startswith('irix'):
++        # IRIX ptys start with SVR4 control characters: ERASE is ^H and INTR
++        # is DEL.  Input written before readline switches the terminal to
++        # raw mode is edited by the line discipline, which would eat the ^H
++        # characters the tests send.  Use the usual ERASE=DEL, INTR=^C.
++        import termios
++        attrs = termios.tcgetattr(slave)
++        attrs[6][termios.VERASE] = b'\x7f'
++        attrs[6][termios.VINTR] = b'\x03'
++        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+     args = (sys.executable, '-c', script)
+ 
+     # Isolate readline from personal init files by setting INPUTRC
+diff -ruN a/Lib/test/test_cprofile.py b/Lib/test/test_cprofile.py
+--- a/Lib/test/test_cprofile.py	2026-10-25 12:12:00
++++ b/Lib/test/test_cprofile.py	2026-11-26 16:27:22
+@@ -223,6 +223,9 @@
+                      "No 'forkserver' start method on Windows")
+     def test_process_forkserver_pickle(self):
+         # gh-140729: test use Process in cProfile.
++        import multiprocessing
++        if 'forkserver' not in multiprocessing.get_all_start_methods():
++            self.skipTest('forkserver start method not available')
+         self._test_process_run_pickle('forkserver')
+ 
+ 
+diff -ruN a/Lib/test/test_glob.py b/Lib/test/test_glob.py
+--- a/Lib/test/test_glob.py	2026-10-25 12:12:00
++++ b/Lib/test/test_glob.py	2026-11-26 16:27:22
+@@ -49,7 +49,8 @@
+         if self.dir_fd is not None:
+             os.close(self.dir_fd)
+         if {os.open, os.stat} <= os.supports_dir_fd and os.scandir in os.supports_fd:
+-            self.dir_fd = os.open(self.tempdir, os.O_RDONLY | os.O_DIRECTORY)
++            self.dir_fd = os.open(self.tempdir,
++                                  os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+         else:
+             self.dir_fd = None
+ 
+diff -ruN a/Lib/test/test_posix.py b/Lib/test/test_posix.py
+--- a/Lib/test/test_posix.py	2026-10-25 12:12:00
++++ b/Lib/test/test_posix.py	2026-11-30 14:45:00
+@@ -54,6 +54,20 @@
+ requires_sched = unittest.skipUnless(_supports_sched(), 'requires POSIX scheduler API')
+ 
+ 
++def _requires_sched_setparam(test):
++    # IRIX: an unprivileged process may not set even its current scheduling
++    # parameters (EPERM), so a posix_spawn() child given scheduler attributes
++    # exits 127.
++    def wrapper(self):
++        try:
++            os.sched_setparam(0, os.sched_getparam(0))
++        except PermissionError:
++            self.skipTest('not permitted to set scheduling parameters')
++        return test(self)
++    wrapper.__name__ = test.__name__
++    return wrapper
++
++
+ class PosixTester(unittest.TestCase):
+ 
+     def setUp(self):
+@@ -2068,6 +2082,7 @@
+     @requires_sched
+     @unittest.skipIf(sys.platform.startswith(('freebsd', 'netbsd')),
+                      "bpo-34685: test can fail on BSD")
++    @_requires_sched_setparam
+     def test_setscheduler_only_param(self):
+         policy = os.sched_getscheduler(0)
+         priority = os.sched_get_priority_min(policy)
+@@ -2094,6 +2109,7 @@
+                         os.SCHED_IDLE,
+                         os.SCHED_DEADLINE],
+                      "Skip test due to glibc posix_spawn policy")
++    @_requires_sched_setparam
+     def test_setscheduler_with_policy(self):
+         policy = os.sched_getscheduler(0)
+         priority = os.sched_get_priority_min(policy)
+diff -ruN a/Lib/test/test_socket.py b/Lib/test/test_socket.py
+--- a/Lib/test/test_socket.py	2026-10-25 12:12:00
++++ b/Lib/test/test_socket.py	2026-11-30 14:45:00
+@@ -3965,9 +3965,11 @@
+         # Test CMSG_SPACE() with various valid and invalid values,
+         # checking the assumptions used by sendmsg().
+         toobig = self.socklen_t_limit - socket.CMSG_SPACE(1) + 1
+-        if SOLARIS and platform.processor() == "sparc":
++        if ((SOLARIS and platform.processor() == "sparc")
++                or sys.platform.startswith("irix")):
+             # On Solaris SPARC, number of bytes returned by socket.CMSG_SPACE
+-            # increases at different lengths; see gh-91214.
++            # increases at different lengths; see gh-91214.  IRIX has the
++            # same layout (12-byte cmsghdr, 8-byte alignment).
+             toobig -= 3
+         values = list(range(257)) + list(range(toobig - 257, toobig))
+ 
+diff -ruN a/Lib/test/test_strftime.py b/Lib/test/test_strftime.py
+--- a/Lib/test/test_strftime.py	2026-10-25 12:12:00
++++ b/Lib/test/test_strftime.py	2026-11-25 11:59:58
+@@ -197,7 +197,7 @@
+     def test_y_before_1900(self):
+         # Issue #13674, #19634
+         t = (1899, 1, 1, 0, 0, 0, 0, 0, 0)
+-        if sys.platform.startswith(("aix", "sunos", "solaris")):
++        if sys.platform.startswith(("aix", "irix", "sunos", "solaris")):
+             with self.assertRaises(ValueError):
+                 time.strftime("%y", t)
+         else:
+diff -ruN a/Misc/python-config.sh.in b/Misc/python-config.sh.in
+--- a/Misc/python-config.sh.in	2026-10-25 12:12:00
++++ b/Misc/python-config.sh.in	2026-11-30 14:45:00
+@@ -1,5 +1,10 @@
+ #!/bin/sh
+ 
++# IRIX /bin/sh does not expand $(...): run the script under ksh instead.
++if [ "$(echo x)" != x ] && [ -x /bin/ksh ]; then
++    case "$0" in */*) exec /bin/ksh "$0" "$@" ;; *) exec /bin/ksh "./$0" "$@" ;; esac
++fi
++
+ # Keep this script in sync with python-config.in
+ 
+ exit_with_usage ()
+diff -ruN a/Modules/_ctypes/callbacks.c b/Modules/_ctypes/callbacks.c
+--- a/Modules/_ctypes/callbacks.c	2026-10-25 12:12:00
++++ b/Modules/_ctypes/callbacks.c	2026-11-25 15:07:19
+@@ -293,7 +293,12 @@
+                 widened = narrow_res.u16;
+                 break;
+             case FFI_TYPE_UINT32:
++#ifdef __sgi
++                /* N32 keeps all 32-bit values sign-extended in registers */
++                widened = (ffi_arg)(ffi_sarg)narrow_res.s32;
++#else
+                 widened = narrow_res.u32;
++#endif
+                 break;
+             default:
+                 Py_UNREACHABLE();
+diff -ruN a/Modules/_hacl/include/krml/internal/target.h b/Modules/_hacl/include/krml/internal/target.h
+--- a/Modules/_hacl/include/krml/internal/target.h	2026-10-25 12:12:00
++++ b/Modules/_hacl/include/krml/internal/target.h	2026-11-25 11:56:23
+@@ -212,6 +212,10 @@
+ #  define _KRML_CHECK_SIZE_PRAGMA
+ #endif
+ 
++#ifndef SIZE_MAX
++#  define SIZE_MAX ((size_t)-1)
++#endif
++
+ #define KRML_CHECK_SIZE(size_elt, sz)                                          \
+   do {                                                                         \
+     _KRML_CHECK_SIZE_PRAGMA                                                    \
+diff -ruN a/Modules/_hacl/include/krml/lowstar_endianness.h b/Modules/_hacl/include/krml/lowstar_endianness.h
+--- a/Modules/_hacl/include/krml/lowstar_endianness.h	2026-10-25 12:12:00
++++ b/Modules/_hacl/include/krml/lowstar_endianness.h	2026-11-25 11:56:23
+@@ -118,8 +118,8 @@
+ #  define htole64(x)                                                           \
+     (__extension__({                                                           \
+       uint64_t __temp = (x);                                                   \
+-      uint32_t __low = htobe32((uint32_t)__temp);                              \
+-      uint32_t __high = htobe32((uint32_t)(__temp >> 32));                     \
++      uint32_t __low = htole32((uint32_t)__temp);                              \
++      uint32_t __high = htole32((uint32_t)(__temp >> 32));                     \
+       (((uint64_t)__low) << 32) | __high;                                      \
+     }))
+ #  define le64toh(x) (htole64((x)))
+diff -ruN a/Modules/_multiprocessing/posixshmem.c b/Modules/_multiprocessing/posixshmem.c
+--- a/Modules/_multiprocessing/posixshmem.c	2026-10-25 12:12:00
++++ b/Modules/_multiprocessing/posixshmem.c	2026-11-25 11:56:23
+@@ -17,6 +17,38 @@
+ #endif
+ 
+ 
++#ifdef __sgi
++/* IRIX uses the name as a literal path, so "/name" would be created in the
++   root directory.  Keep the objects in /tmp, as semaphore.c does. */
++#define SGI_SHM_PATH(buf, name) \
++    ((size_t)snprintf((buf), sizeof(buf), "/tmp%s%s", \
++                      (name)[0] == '/' ? "" : "/", (name)) < sizeof(buf))
++
++static int
++sgi_shm_open(const char *name, int flags, mode_t mode)
++{
++    char buf[1024];
++    if (!SGI_SHM_PATH(buf, name)) {
++        errno = ENAMETOOLONG;
++        return -1;
++    }
++    return shm_open(buf, flags, mode);
++}
++
++static int
++sgi_shm_unlink(const char *name)
++{
++    char buf[1024];
++    if (!SGI_SHM_PATH(buf, name)) {
++        errno = ENAMETOOLONG;
++        return -1;
++    }
++    return shm_unlink(buf);
++}
++#define shm_open(name, flags, mode) sgi_shm_open((name), (flags), (mode))
++#define shm_unlink(name) sgi_shm_unlink(name)
++#endif
++
+ /*[clinic input]
+ module _posixshmem
+ [clinic start generated code]*/
+diff -ruN a/Modules/_multiprocessing/semaphore.c b/Modules/_multiprocessing/semaphore.c
+--- a/Modules/_multiprocessing/semaphore.c	2026-10-25 12:12:00
++++ b/Modules/_multiprocessing/semaphore.c	2026-11-25 11:56:23
+@@ -222,11 +222,40 @@
+ 
+ #define SEM_CLEAR_ERROR()
+ #define SEM_GET_LAST_ERROR() 0
+-#define SEM_CREATE(name, val, max) sem_open(name, O_CREAT | O_EXCL, 0600, val)
+ #define SEM_CLOSE(sem) sem_close(sem)
+ #define SEM_GETVALUE(sem, pval) sem_getvalue(sem, pval)
+-#define SEM_UNLINK(name) sem_unlink(name)
++#if defined(__sgi)
++#ifndef MAXPATHLEN
++# define MAXPATHLEN 1024
++#endif
++static inline sem_t *adapt_sem_open(const char * name, int oflag,
++			    mode_t mode, unsigned int val)
++{
++  char tmpbuf[MAXPATHLEN];
++  if (snprintf(tmpbuf, sizeof(tmpbuf), "/tmp%s", name) >= (int)sizeof(tmpbuf)) {
++    errno = ENAMETOOLONG;
++    return SEM_FAILED;
++  }
++  return sem_open(tmpbuf, oflag, mode, val);
++}
+ 
++static inline int adapt_sem_unlink(const char * name )
++{
++    char tmpbuf[MAXPATHLEN];
++    if (snprintf(tmpbuf, sizeof(tmpbuf), "/tmp%s", name) >= (int)sizeof(tmpbuf)) {
++      errno = ENAMETOOLONG;
++      return -1;
++    }
++    return sem_unlink(tmpbuf);
++}
++
++# define SEM_CREATE(name, val, max) adapt_sem_open(name, O_CREAT | O_EXCL, 0600, val)
++# define SEM_UNLINK(name) adapt_sem_unlink(name)
++#else
++# define SEM_CREATE(name, val, max) sem_open(name, O_CREAT | O_EXCL, 0600, val)
++# define SEM_UNLINK(name) sem_unlink(name)
++#endif
++
+ /* OS X 10.4 defines SEM_FAILED as -1 instead of (sem_t *)-1;  this gives
+    compiler warnings, and (potentially) undefined behaviour. */
+ #ifdef __APPLE__
+@@ -565,7 +594,17 @@
+ 
+ #ifndef MS_WINDOWS
+     if (name != NULL) {
++#if defined(__sgi)
++      char tmpbuf[MAXPATHLEN];
++      if (snprintf(tmpbuf, sizeof(tmpbuf), "/tmp%s", name) >= (int)sizeof(tmpbuf)) {
++        errno = ENAMETOOLONG;
++        handle = SEM_FAILED;
++      } else {
++        handle = sem_open(tmpbuf, 0);
++      }
++#else
+         handle = sem_open(name, 0);
++#endif
+         if (handle == SEM_FAILED) {
+             PyErr_SetFromErrno(PyExc_OSError);
+             PyMem_Free(name_copy);
+diff -ruN a/Modules/addrinfo.h b/Modules/addrinfo.h
+--- a/Modules/addrinfo.h	2026-10-25 12:12:00
++++ b/Modules/addrinfo.h	2026-11-25 11:56:23
+@@ -125,7 +125,7 @@
+ 
+ #endif /* !HAVE_GETNAMEINFO */
+ 
+-#ifndef HAVE_ADDRINFO
++#if !defined(HAVE_ADDRINFO) && !defined(__sgi)
+ struct addrinfo {
+     int         ai_flags;       /* AI_PASSIVE, AI_CANONNAME */
+     int         ai_family;      /* PF_xxx */
+@@ -138,7 +138,7 @@
+ };
+ #endif /* !HAVE_ADDRINFO */
+ 
+-#ifndef HAVE_SOCKADDR_STORAGE
++#if !defined(HAVE_SOCKADDR_STORAGE) && !defined(__sgi)
+ /*
+  * RFC 2553: protocol-independent placeholder for socket addresses
+  */
+diff -ruN a/Modules/expat/internal.h b/Modules/expat/internal.h
+--- a/Modules/expat/internal.h	2026-10-25 12:00:00
++++ b/Modules/expat/internal.h	2026-11-26 18:10:00
+@@ -91,6 +91,15 @@
+ #    endif
+ #  else
+ #    include <inttypes.h> // PRIdPTR, PRIuPTR
++#    if ! defined(PRIdPTR) && defined(__sgi) // IRIX <inttypes.h> lacks these
++#      if _MIPS_SZPTR == 64
++#        define PRIdPTR "ld"
++#        define PRIuPTR "lu"
++#      else
++#        define PRIdPTR "d"
++#        define PRIuPTR "u"
++#      endif
++#    endif
+ #    define EXPAT_FMT_LLX(midpart) "%" midpart "llx"
+ #    define EXPAT_FMT_ULL(midpart) "%" midpart "llu"
+ #    define EXPAT_FMT_PTRDIFF_T(midpart) "%" midpart PRIdPTR
+diff -ruN a/Modules/mathmodule.c b/Modules/mathmodule.c
+--- a/Modules/mathmodule.c	2026-10-25 12:12:00
++++ b/Modules/mathmodule.c	2026-11-25 16:48:35
+@@ -72,6 +72,172 @@
+ 
+ #include "clinic/mathmodule.c.h"
+ 
++#ifdef __sgi
++/* IRIX libm: fmod() of a positive x returns -0.0 for exact multiples, and
++   erf()/erfc() set errno to EDOM for NaN. */
++static double
++sgi_fmod(double x, double y)
++{
++    double r = fmod(x, y);
++    return r == 0.0 ? copysign(0.0, x) : r;
++}
++
++static double
++sgi_erf(double x)
++{
++    return Py_IS_NAN(x) ? x : erf(x);
++}
++
++static double
++sgi_erfc(double x)
++{
++    return Py_IS_NAN(x) ? x : erfc(x);
++}
++#define fmod(x, y) sgi_fmod((x), (y))
++/* Object-like: these are also passed as function pointers */
++#define erf sgi_erf
++#define erfc sgi_erfc
++
++/* IRIX libm: fma(x, y, -x*y) returns 0.0 instead of the rounding error, and
++   prints "__round_d: bad mantissa" to stderr.  Correctly rounded replacement
++   (round to nearest, ties to even) using integer arithmetic. */
++#define UNRELIABLE_FMA 1
++
++typedef struct { uint64_t hi, lo; } sgi_u128;
++
++static sgi_u128
++sgi_shl(sgi_u128 a, int n)
++{
++    if (n >= 64) {
++        a.hi = a.lo << (n - 64);
++        a.lo = 0;
++    }
++    else if (n > 0) {
++        a.hi = (a.hi << n) | (a.lo >> (64 - n));
++        a.lo <<= n;
++    }
++    return a;
++}
++
++/* Shift right; *lost is set if any one bits fall off. */
++static sgi_u128
++sgi_shr(sgi_u128 a, int n, int *lost)
++{
++    *lost = 0;
++    if (n >= 128) {
++        *lost = (a.hi | a.lo) != 0;
++        a.hi = a.lo = 0;
++    }
++    else if (n >= 64) {
++        *lost = a.lo != 0 || (n > 64 && (a.hi << (128 - n)) != 0);
++        a.lo = a.hi >> (n - 64);
++        a.hi = 0;
++    }
++    else if (n > 0) {
++        *lost = (a.lo << (64 - n)) != 0;
++        a.lo = (a.lo >> n) | (a.hi << (64 - n));
++        a.hi >>= n;
++    }
++    return a;
++}
++
++static int
++sgi_clz(sgi_u128 a)
++{
++    return a.hi ? __builtin_clzll(a.hi) : 64 + __builtin_clzll(a.lo);
++}
++
++static double
++sgi_fma(double x, double y, double z)
++{
++    if (!isfinite(x) || !isfinite(y) || x == 0.0 || y == 0.0) {
++        return x * y + z;
++    }
++    if (!isfinite(z)) {
++        return z;
++    }
++    if (z == 0.0) {
++        return x * y;
++    }
++
++    int ex, ey, ez;
++    uint64_t mx = (uint64_t)ldexp(frexp(fabs(x), &ex), 53);
++    uint64_t my = (uint64_t)ldexp(frexp(fabs(y), &ey), 53);
++    uint64_t mz = (uint64_t)ldexp(frexp(fabs(z), &ez), 53);
++    int neg_p = (__builtin_signbit(x) != 0) != (__builtin_signbit(y) != 0);
++    int neg_z = __builtin_signbit(z) != 0;
++
++    /* a * 2**ea = |x*y| */
++    uint64_t xh = mx >> 32, xl = mx & 0xffffffffU;
++    uint64_t yh = my >> 32, yl = my & 0xffffffffU;
++    uint64_t t = xl * yl, u = xh * yl + (t >> 32);
++    uint64_t v = xl * yh + (u & 0xffffffffU);
++    sgi_u128 a, b;
++    a.hi = xh * yh + (u >> 32) + (v >> 32);
++    a.lo = (v << 32) | (t & 0xffffffffU);
++    int ea = ex + ey - 106;
++    /* b * 2**eb = |z| */
++    b.hi = 0;
++    b.lo = mz;
++    int eb = ez - 53;
++
++    /* Put both leading bits at bit 125, the larger number in a. */
++    int n = sgi_clz(a) - 2;
++    a = sgi_shl(a, n);
++    ea -= n;
++    n = sgi_clz(b) - 2;
++    b = sgi_shl(b, n);
++    eb -= n;
++    int neg = neg_p, differ = neg_p != neg_z;
++    if (eb > ea || (eb == ea && (b.hi > a.hi ||
++                                 (b.hi == a.hi && b.lo > a.lo)))) {
++        sgi_u128 tmp = a;
++        a = b;
++        b = tmp;
++        int e = ea;
++        ea = eb;
++        eb = e;
++        neg = neg_z;
++    }
++
++    /* a has at least 20 trailing zero bits, so that a sticky bit is enough. */
++    int lost;
++    b = sgi_shr(b, ea - eb, &lost);
++    b.lo |= (uint64_t)lost;
++    sgi_u128 r;
++    if (differ) {
++        r.lo = a.lo - b.lo;
++        r.hi = a.hi - b.hi - (a.lo < b.lo);
++    }
++    else {
++        r.lo = a.lo + b.lo;
++        r.hi = a.hi + b.hi + (r.lo < a.lo);
++    }
++    if ((r.hi | r.lo) == 0) {
++        return 0.0;
++    }
++
++    /* Round to the available precision: less than 53 bits if subnormal. */
++    n = sgi_clz(r);
++    r = sgi_shl(r, n);
++    int top = ea - n + 127;              /* exponent of the leading bit */
++    int prec = top >= -1022 ? 53 : 53 + 1022 + top;
++    if (prec < 0) {
++        return neg ? -0.0 : 0.0;
++    }
++    int rest, half;
++    sgi_u128 h = sgi_shr(r, 128 - prec - 1, &rest);
++    half = (int)(h.lo & 1);
++    uint64_t m = h.lo >> 1;
++    if (half && (rest || (m & 1))) {
++        m++;
++    }
++    double res = ldexp((double)m, top - prec + 1);
++    return neg ? -res : res;
++}
++#define fma sgi_fma
++#endif
++
+ /*[clinic input]
+ module math
+ [clinic start generated code]*/
+@@ -2221,7 +2387,12 @@
+         return Py_BuildValue("(dd)", x, x);
+ 
+     errno = 0;
++#ifdef __sgi
++    /* IRIX modf(-0.0) returns +0.0; both parts take the sign of x */
++    x = copysign(modf(x, &y), x);
++#else
+     x = modf(x, &y);
++#endif
+     return Py_BuildValue("(dd)", x, y);
+ }
+ 
+diff -ruN a/Modules/mmapmodule.c b/Modules/mmapmodule.c
+--- a/Modules/mmapmodule.c	2026-10-25 12:12:00
++++ b/Modules/mmapmodule.c	2026-11-25 11:56:23
+@@ -65,6 +65,14 @@
+ #ifdef UNIX
+ #include <sys/mman.h>
+ #include <sys/stat.h>
++#if defined(__sgi)
++/* Hidden by <sys/mman.h> while _XOPEN_SOURCE is defined */
++extern int madvise(void *, size_t, int);
++/* The only advice the IRIX kernel accepts; the others fail with EINVAL */
++# ifndef MADV_DONTNEED
++#  define MADV_DONTNEED 4
++# endif
++#endif
+ 
+ #if defined(HAVE_SYSCONF) && defined(_SC_PAGESIZE)
+ static int
+diff -ruN a/Modules/posixmodule.c b/Modules/posixmodule.c
+--- a/Modules/posixmodule.c	2026-10-25 12:12:00
++++ b/Modules/posixmodule.c	2026-11-25 11:59:58
+@@ -267,6 +267,17 @@
+ #  if defined(HAVE_TERMIOS_H)
+ #    include <termios.h>
+ #  endif
++#if defined(__sgi) && !defined(TIOCGWINSZ)
++/* Hidden by <sys/termios.h> while _XOPEN_SOURCE is defined */
++struct winsize {
++    unsigned short ws_row;
++    unsigned short ws_col;
++    unsigned short ws_xpixel;
++    unsigned short ws_ypixel;
++};
++#  define TIOCGWINSZ 0x40087468
++#  define TIOCSWINSZ 0x80087467
++#endif
+ #  if defined(TIOCGWINSZ)
+ #    define TERMSIZE_USE_IOCTL
+ #  endif
+@@ -419,6 +430,15 @@
+ #  undef HAVE_SCHED_SETAFFINITY
+ #endif
+ 
++#ifdef __sgi
++extern int      initgroups(char *, int);
++extern int seteuid(uid_t);
++extern int setegid(gid_t);
++# ifndef NSIG
++#  define NSIG 65
++# endif
++#endif
++
+ /* On android API level 21, 'AT_EACCESS' is not declared although
+  * HAVE_FACCESSAT is defined. */
+ #ifdef __ANDROID__
+@@ -701,12 +721,23 @@
+ }
+ 
+ 
++#ifdef __sgi
++extern unsigned long _PyThread_fork_gen;
++extern int _PyThread_fork_child;
++#endif
++
+ void
+ PyOS_AfterFork_Child(void)
+ {
+     PyStatus status;
+     _PyRuntimeState *runtime = &_PyRuntime;
+ 
++#ifdef __sgi
++    /* See thread_pthread.h */
++    _PyThread_fork_gen++;
++    _PyThread_fork_child = 1;
++#endif
++
+     // re-creates runtime->interpreters.mutex (HEAD_UNLOCK)
+     status = _PyRuntimeState_ReInitThreads(runtime);
+     if (_PyStatus_EXCEPTION(status)) {
+@@ -765,6 +796,9 @@
+         goto fatal_error;
+     }
+ 
++#ifdef __sgi
++    _PyThread_fork_child = 0;
++#endif
+     run_at_forkers(tstate->interp->after_forkers_child, 0);
+     return;
+ 
+@@ -9023,9 +9057,9 @@
+ #endif /* defined(HAVE_OPENPTY) || defined(HAVE__GETPTY) || defined(HAVE_DEV_PTMX) */
+ 
+ 
+-#if defined(HAVE_SETSID) && defined(TIOCSCTTY)
++#if defined(HAVE_SETSID) && (defined(TIOCSCTTY) || defined(__sgi))
+ #define HAVE_FALLBACK_LOGIN_TTY 1
+-#endif /* defined(HAVE_SETSID) && defined(TIOCSCTTY) */
++#endif /* defined(HAVE_SETSID) && (defined(TIOCSCTTY) || defined(__sgi)) */
+ 
+ #if defined(HAVE_LOGIN_TTY) || defined(HAVE_FALLBACK_LOGIN_TTY)
+ /*[clinic input]
+@@ -9056,9 +9090,23 @@
+     }
+ 
+     /* The tty becomes the controlling terminal. */
++#ifdef TIOCSCTTY
+     if (ioctl(fd, TIOCSCTTY, (char *)NULL) == -1) {
+         return posix_error();
+     }
++#else
++    /* System V: the first tty opened by a session leader without a controlling
++       terminal becomes its controlling terminal. */
++    const char *tty_name = ttyname(fd);
++    if (tty_name == NULL) {
++        return posix_error();
++    }
++    int tmp_fd = open(tty_name, O_RDWR);
++    if (tmp_fd == -1) {
++        return posix_error();
++    }
++    close(tmp_fd);
++#endif
+ 
+     /* The tty becomes stdin/stdout/stderr */
+     if (dup2(fd, 0) == -1 || dup2(fd, 1) == -1 || dup2(fd, 2) == -1) {
+@@ -15536,6 +15584,9 @@
+ 
+ #elif defined(__hpux)
+     ncpu = mpctl(MPC_GETNUMSPUS, NULL, NULL);
++
++#elif defined(__sgi)
++    ncpu = sysconf(_SC_NPROC_ONLN);
+ 
+ #elif defined(HAVE_SYSCONF) && defined(_SC_NPROCESSORS_ONLN)
+     ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+diff -ruN a/Modules/selectmodule.c b/Modules/selectmodule.c
+--- a/Modules/selectmodule.c	2026-10-25 12:12:00
++++ b/Modules/selectmodule.c	2026-11-25 11:56:23
+@@ -22,6 +22,12 @@
+ #  include <unistd.h>             // close()
+ #endif
+ 
++#ifdef __sgi
++/* IRIX's /dev/poll never reports pipes as readable, which hangs selectors
++   and asyncio.  poll() and select() work for all descriptor types. */
++#undef HAVE_SYS_DEVPOLL_H
++#endif
++
+ #ifdef HAVE_SYS_DEVPOLL_H
+ #include <sys/resource.h>
+ #include <sys/devpoll.h>
+@@ -53,9 +59,10 @@
+ #include <sys/poll.h>
+ #endif
+ 
+-#ifdef __sgi
++#if defined(__sgi)
+ /* This is missing from unistd.h */
+-extern void bzero(void *, int);
++/*extern void bzero(void *, int);*/
++#include <sys/ioctl.h>
+ #endif
+ 
+ #ifdef HAVE_SYS_TYPES_H
+diff -ruN a/Modules/socketmodule.c b/Modules/socketmodule.c
+--- a/Modules/socketmodule.c	2026-10-25 12:12:00
++++ b/Modules/socketmodule.c	2026-11-25 11:59:58
+@@ -214,7 +214,7 @@
+ #  include <netbt/sco.h>
+ #endif
+ 
+-#if defined(__sgi) && _COMPILER_VERSION>700 && !_SGIAPI
++#if defined(__sgi)
+ /* make sure that the reentrant (gethostbyaddr_r etc)
+    functions are declared correctly if compiling with
+    MIPSPro 7.x in ANSI C mode (default) */
+@@ -224,7 +224,25 @@
+ #undef _SGIAPI /* to avoid warning */
+ #define _SGIAPI 1
+ 
++#define __P(args) args
++
++struct if_nameindex {
++  unsigned int if_index;
++  char * if_name;
++};
++
++extern char * if_indextoname __P((unsigned int, char *));
++extern unsigned int if_nametoindex __P((const char*));
++extern struct if_nameindex * if_nameindex __P((void));
++extern void if_freenameindex __P((struct if_nameindex *));
++
++extern int sethostname(const char*, int);
++
++#define IFNAMSIZ 16
++#define IF_NAMESIZE IFNAMSIZ
++
+ #undef _XOPEN_SOURCE
++#include <unistd.h>
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ #include <netinet/in.h>
+@@ -4381,7 +4399,11 @@
+     retval = Py_BuildValue("NOiN",
+                            (*makeval)(ctx.result, makeval_data),
+                            cmsg_list,
++#if defined(__sgi)
++                           0,
++#else
+                            (int)msg.msg_flags,
++#endif
+                            makesockaddr(get_sock_fd(s), SAS2SA(&addrbuf),
+                                         ((msg.msg_namelen > addrbuflen) ?
+                                          addrbuflen : msg.msg_namelen),
+@@ -6995,6 +7017,29 @@
+     hints.ai_flags = flags;
+     Py_BEGIN_ALLOW_THREADS
+     error = getaddrinfo(hptr, pptr, &hints, &res0);
++#if defined(__sgi)
++    /* IRIX rejects a numeric service when no socket type is given. Ask for
++       stream and datagram separately and join the results. */
++    if (error == EAI_SERVICE && pptr != NULL && socktype == 0) {
++        struct addrinfo *res_dgram = NULL;
++        int error_dgram;
++        hints.ai_socktype = SOCK_STREAM;
++        error = getaddrinfo(hptr, pptr, &hints, &res0);
++        hints.ai_socktype = SOCK_DGRAM;
++        error_dgram = getaddrinfo(hptr, pptr, &hints, &res_dgram);
++        if (error_dgram == 0) {
++            if (error) {
++                res0 = res_dgram;
++                error = 0;
++            }
++            else {
++                for (res = res0; res->ai_next != NULL; res = res->ai_next)
++                    ;
++                res->ai_next = res_dgram;
++            }
++        }
++    }
++#endif
+     Py_END_ALLOW_THREADS
+     if (error) {
+         res0 = NULL;  // gh-100795
+diff -ruN a/Modules/socketmodule.h b/Modules/socketmodule.h
+--- a/Modules/socketmodule.h	2026-10-25 12:12:00
++++ b/Modules/socketmodule.h	2026-11-25 11:56:23
+@@ -8,6 +8,9 @@
+ #   include <sys/socket.h>
+ # endif
+ # include <netinet/in.h>
++# if defined(__sgi)
++#  include <sys/bsd_types.h>
++# endif
+ # include <netinet/tcp.h>
+ 
+ #else /* MS_WINDOWS */
+diff -ruN a/Modules/termios.c b/Modules/termios.c
+--- a/Modules/termios.c	2026-10-25 12:12:00
++++ b/Modules/termios.c	2026-11-25 11:56:23
+@@ -33,6 +33,18 @@
+ #  include <sys/sockio.h>
+ #endif
+ 
++#if defined(__sgi) && !defined(TIOCGWINSZ)
++/* Hidden by <sys/termios.h> while _XOPEN_SOURCE is defined */
++struct winsize {
++    unsigned short ws_row;
++    unsigned short ws_col;
++    unsigned short ws_xpixel;
++    unsigned short ws_ypixel;
++};
++#  define TIOCGWINSZ 0x40087468
++#  define TIOCSWINSZ 0x80087467
++#endif
++
+ /* HP-UX requires that this be included to pick up MDCD, MCTS, MDSR,
+  * MDTR, MRI, and MRTS (apparently used internally by some things
+  * defined as macros; these are not used here directly).
+diff -ruN a/Modules/timemodule.c b/Modules/timemodule.c
+--- a/Modules/timemodule.c	2026-10-25 12:12:00
++++ b/Modules/timemodule.c	2026-11-25 11:56:23
+@@ -802,7 +802,7 @@
+             return NULL;
+         }
+     }
+-#elif (defined(_AIX) || (defined(__sun) && defined(__SVR4))) && defined(HAVE_WCSFTIME)
++#elif (defined(_AIX) || defined(__sgi) || (defined(__sun) && defined(__SVR4))) && defined(HAVE_WCSFTIME)
+     for (const time_char *f = wcschr(format, '%');
+         f != NULL;
+         f = wcschr(f + 2, '%'))
+@@ -813,7 +813,7 @@
+            returns "0/" instead of "99" */
+         if (f[1] == L'y' && tm->tm_year < 0) {
+             PyErr_SetString(PyExc_ValueError,
+-                            "format %y requires year >= 1900 on AIX");
++                            "format %y requires year >= 1900 on this platform");
+             return NULL;
+         }
+     }
+@@ -866,6 +866,35 @@
+     }
+ }
+ 
++#ifdef __sgi
++/* IRIX strftime() has no %z.  Seconds east of UTC for a local time. */
++static long
++sgi_gmtoff(PyObject *tup, const struct tm *tm, time_module_state *state)
++{
++    if (tup != NULL && Py_IS_TYPE(tup, state->struct_time_type)) {
++        PyObject *item = PyStructSequence_GET_ITEM(tup, 10);
++        if (item != NULL && PyLong_Check(item)) {
++            long off = PyLong_AsLong(item);
++            if (off != -1 || !PyErr_Occurred()) {
++                return off;
++            }
++            PyErr_Clear();
++        }
++    }
++    struct tm local = *tm, utc;
++    time_t t = mktime(&local);
++    if (t == (time_t)-1 || gmtime_r(&t, &utc) == NULL) {
++        return -(long)timezone;
++    }
++    long days = local.tm_yday - utc.tm_yday;
++    if (local.tm_year != utc.tm_year) {
++        days = local.tm_year > utc.tm_year ? 1 : -1;
++    }
++    return ((days * 24 + local.tm_hour - utc.tm_hour) * 60
++            + local.tm_min - utc.tm_min) * 60 + local.tm_sec - utc.tm_sec;
++}
++#endif
++
+ static PyObject *
+ time_strftime(PyObject *module, PyObject *args)
+ {
+@@ -920,7 +949,16 @@
+         PyErr_NoMemory();
+         return NULL;
+     }
++#ifdef __sgi
++    /* Room to expand each "%z" into "+hhmm" */
++    if ((size_t)format_size > (PY_SSIZE_T_MAX/sizeof(time_char) - 1) / 3) {
++        PyErr_NoMemory();
++        return NULL;
++    }
++    format = PyMem_Malloc((format_size * 3 + 1)*sizeof(time_char));
++#else
+     format = PyMem_Malloc((format_size + 1)*sizeof(time_char));
++#endif
+     if (format == NULL) {
+         PyErr_NoMemory();
+         return NULL;
+@@ -937,6 +975,27 @@
+             if (!c || c > 127) {
+                 break;
+             }
++#ifdef __sgi
++            if (c == '%' && i + 1 < format_size) {
++                Py_UCS4 next = PyUnicode_READ_CHAR(format_arg, i + 1);
++                if (next == 'z') {
++                    char zone[16];
++                    long off = sgi_gmtoff(tup, &buf, state);
++                    long mins = labs(off) / 60;
++                    snprintf(zone, sizeof(zone), "%c%02ld%02ld",
++                             off < 0 ? '-' : '+', mins / 60 % 100, mins % 60);
++                    for (const char *p = zone; *p; p++) {
++                        format[fmtlen++] = *p;
++                    }
++                    i++;
++                    continue;
++                }
++                if (next == '%') {
++                    format[fmtlen++] = '%';
++                    i++;
++                }
++            }
++#endif
+             format[fmtlen++] = (char)c;
+         }
+         if (fmtlen) {
+diff -ruN a/Objects/complexobject.c b/Objects/complexobject.c
+--- a/Objects/complexobject.c	2026-10-25 12:12:00
++++ b/Objects/complexobject.c	2026-11-25 19:29:11
+@@ -322,6 +322,12 @@
+         r.imag = 0.;
+     }
+     else {
++#ifdef __sgi
++        /* IRIX libm sets errno to EDOM for NaN and infinite arguments,
++           which would be reported as "zero to a negative or complex
++           power".  Only _Py_ADJUST_ERANGE2 below should set errno. */
++        int saved_errno = errno;
++#endif
+         vabs = hypot(a.real,a.imag);
+         len = pow(vabs,b.real);
+         at = atan2(a.imag, a.real);
+@@ -332,6 +338,9 @@
+         }
+         r.real = len*cos(phase);
+         r.imag = len*sin(phase);
++#ifdef __sgi
++        errno = saved_errno;
++#endif
+ 
+         _Py_ADJUST_ERANGE2(r.real, r.imag);
+     }
+@@ -735,7 +744,14 @@
+     errno = 0;
+     // Check whether the exponent has a small integer value, and if so use
+     // a faster and more accurate algorithm.
++#ifdef __sgi
++    /* IRIX floor() sets errno to EDOM for NaN; b.real - b.real == 0.0
++       rules out NaN and infinities without calling it. */
++    if (b.imag == 0.0 && b.real - b.real == 0.0 &&
++        b.real == floor(b.real) && fabs(b.real) <= 100.0) {
++#else
+     if (b.imag == 0.0 && b.real == floor(b.real) && fabs(b.real) <= 100.0) {
++#endif
+         p = c_powi(a, (long)b.real);
+         _Py_ADJUST_ERANGE2(p.real, p.imag);
+     }
+diff -ruN a/Programs/python.c b/Programs/python.c
+--- a/Programs/python.c	2026-10-25 12:12:00
++++ b/Programs/python.c	2026-11-25 11:56:23
+@@ -9,9 +9,24 @@
+     return Py_Main(argc, argv);
+ }
+ #else
++
++#if defined(__sgi) && defined(__mips)
++#include <sys/fpu.h>
++#endif
++
+ int
+ main(int argc, char **argv)
+ {
++#if defined(__sgi) && defined(__mips)
++    /* IRIX starts processes with the FPU in flush-to-zero mode, so that
++       subnormal results become 0.0.  Python expects IEEE 754 gradual
++       underflow.  New threads inherit this setting.  Done here rather than
++       in the library so that embedding programs keep their own FPU mode. */
++    union fpc_csr csr;
++    csr.fc_word = get_fpc_csr();
++    csr.fc_struct.flush = 0;
++    set_fpc_csr(csr.fc_word);
++#endif
+     return Py_BytesMain(argc, argv);
+ }
+ #endif
+diff -ruN a/Python/ceval.c b/Python/ceval.c
+--- a/Python/ceval.c	2026-10-25 12:12:00
++++ b/Python/ceval.c	2026-11-25 11:59:58
+@@ -376,6 +376,9 @@
+ #  define Py_C_STACK_SIZE 1200000
+ #elif defined(__sparc__)
+ #  define Py_C_STACK_SIZE 1600000
++#elif defined(__sgi)
++   // Threads get 2 MiB, see THREAD_STACK_SIZE in thread_pthread.h
++#  define Py_C_STACK_SIZE 1900000
+ #elif defined(__hppa__) || defined(__powerpc64__)
+ #  define Py_C_STACK_SIZE 2000000
+ #else
+diff -ruN a/Python/fileutils.c b/Python/fileutils.c
+--- a/Python/fileutils.c	2026-10-25 12:12:00
++++ b/Python/fileutils.c	2026-11-25 11:56:23
+@@ -2778,8 +2778,8 @@
+ _Py_set_blocking(int fd, int blocking)
+ {
+ /* bpo-41462: On VxWorks, ioctl(FIONBIO) only works on sockets.
+-   Use fcntl() instead. */
+-#if defined(HAVE_SYS_IOCTL_H) && defined(FIONBIO) && !defined(__VXWORKS__)
++   Use fcntl() instead.  IRIX: FIONBIO has no effect on pipes. */
++#if defined(HAVE_SYS_IOCTL_H) && defined(FIONBIO) && !defined(__VXWORKS__) && !defined(__sgi)
+     int arg = !blocking;
+     if (ioctl(fd, FIONBIO, &arg) < 0)
+         goto error;
+diff -ruN a/Python/pytime.c b/Python/pytime.c
+--- a/Python/pytime.c	2026-10-25 12:12:00
++++ b/Python/pytime.c	2026-11-25 11:56:23
+@@ -1185,6 +1185,9 @@
+ #ifdef CLOCK_HIGHRES
+     const clockid_t clk_id = CLOCK_HIGHRES;
+     const char *implementation = "clock_gettime(CLOCK_HIGHRES)";
++#elif defined(__sgi)
++    const clockid_t clk_id = CLOCK_SGI_CYCLE;
++    const char *implementation = "clock_gettime(CLOCK_SGI_CYCLE)";
+ #else
+     const clockid_t clk_id = CLOCK_MONOTONIC;
+     const char *implementation = "clock_gettime(CLOCK_MONOTONIC)";
+diff -ruN a/Python/sysmodule.c b/Python/sysmodule.c
+--- a/Python/sysmodule.c	2026-10-25 12:12:00
++++ b/Python/sysmodule.c	2026-11-25 11:56:23
+@@ -2713,7 +2713,12 @@
+     char filename[100];
+     pid_t pid = getpid();
+     // Use nofollow flag to prevent symlink attacks.
++#ifdef O_NOFOLLOW
+     int flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW;
++#else
++    // O_EXCL does not follow a symlink either.
++    int flags = O_WRONLY | O_CREAT | O_APPEND | O_EXCL;
++#endif
+ #ifdef O_CLOEXEC
+     flags |= O_CLOEXEC;
+ #endif
+diff -ruN a/Python/thread_pthread.h b/Python/thread_pthread.h
+--- a/Python/thread_pthread.h	2026-10-25 12:12:00
++++ b/Python/thread_pthread.h	2026-11-25 11:56:23
+@@ -58,6 +58,11 @@
+ #undef  THREAD_STACK_SIZE
+ #define THREAD_STACK_SIZE       0x200000
+ #endif
++/* The IRIX default is too small for 1000 recursive Python calls. */
++#if defined(__sgi) && defined(THREAD_STACK_SIZE) && THREAD_STACK_SIZE == 0
++#undef  THREAD_STACK_SIZE
++#define THREAD_STACK_SIZE       0x200000
++#endif
+ /* bpo-38852: test_threading.test_recursion_limit() checks that 1000 recursive
+    Python calls (default recursion limit) doesn't crash, but raise a regular
+    RecursionError exception. In debug mode, Python function calls allocates
+@@ -191,8 +196,20 @@
+     /* a <cond, mutex> pair to handle an acquire of a locked lock */
+     pthread_cond_t   lock_released;
+     pthread_mutex_t  mut;
++#ifdef __sgi
++    unsigned long    fork_gen;  /* fork generation lock_released belongs to */
++#endif
+ } pthread_lock;
+ 
++#ifdef __sgi
++/* IRIX keeps the queue of waiting threads inside the condition variable.  In a
++   forked child the queue still names threads which no longer exist, and waking
++   one crashes in _SGIPT_pt_dequeue().  Locks inherited through fork() are
++   recognized by their generation and get a fresh condition variable. */
++unsigned long _PyThread_fork_gen = 0;
++int _PyThread_fork_child = 0;   /* in PyOS_AfterFork_Child(), single-threaded */
++#endif
++
+ #define CHECK_STATUS(name)  if (status != 0) { perror(name); error = 1; }
+ #define CHECK_STATUS_PTHREAD(name)  if (status != 0) { fprintf(stderr, \
+     "%s: %s\n", name, strerror(status)); error = 1; }
+@@ -638,6 +655,30 @@
+ /*
+  * Lock support.
+  */
++#ifdef __sgi
++/* Single-threaded part of fork(): the mutex may have been held by a thread
++   which is gone, so replace it too. */
++static void
++lock_renew_in_child(pthread_lock *lock)
++{
++    if (_PyThread_fork_child && lock->fork_gen != _PyThread_fork_gen) {
++        (void)pthread_mutex_init(&lock->mut, NULL);
++        (void)_PyThread_cond_init(&lock->lock_released);
++        lock->fork_gen = _PyThread_fork_gen;
++    }
++}
++
++/* First use after fork() returned; called with lock->mut held. */
++static void
++lock_renew_cond(pthread_lock *lock)
++{
++    if (lock->fork_gen != _PyThread_fork_gen) {
++        (void)_PyThread_cond_init(&lock->lock_released);
++        lock->fork_gen = _PyThread_fork_gen;
++    }
++}
++#endif
++
+ PyThread_type_lock
+ PyThread_allocate_lock(void)
+ {
+@@ -650,6 +691,9 @@
+     lock = (pthread_lock *) PyMem_RawCalloc(1, sizeof(pthread_lock));
+     if (lock) {
+         lock->locked = 0;
++#ifdef __sgi
++        lock->fork_gen = _PyThread_fork_gen;
++#endif
+ 
+         status = pthread_mutex_init(&lock->mut, NULL);
+         CHECK_STATUS_PTHREAD("pthread_mutex_init");
+@@ -680,6 +724,14 @@
+ 
+     (void) error; /* silence unused-but-set-variable warning */
+ 
++#ifdef __sgi
++    if (thelock->fork_gen != _PyThread_fork_gen) {
++        /* Inherited through fork(): may look busy, don't destroy */
++        PyMem_RawFree((void *)thelock);
++        return;
++    }
++#endif
++
+     /* some pthread-like implementations tie the mutex to the cond
+      * and must have the cond destroyed first.
+      */
+@@ -700,6 +752,9 @@
+     pthread_lock *thelock = (pthread_lock *)lock;
+     int status, error = 0;
+ 
++#ifdef __sgi
++    lock_renew_in_child(thelock);
++#endif
+     if (microseconds == 0) {
+         status = pthread_mutex_trylock( &thelock->mut );
+         if (status != EBUSY) {
+@@ -714,6 +769,10 @@
+         goto done;
+     }
+ 
++#ifdef __sgi
++    lock_renew_cond(thelock);
++#endif
++
+     if (thelock->locked == 0) {
+         success = PY_LOCK_ACQUIRED;
+         goto unlock;
+@@ -786,8 +845,15 @@
+ 
+     (void) error; /* silence unused-but-set-variable warning */
+ 
++#ifdef __sgi
++    lock_renew_in_child(thelock);
++#endif
+     status = pthread_mutex_lock( &thelock->mut );
+     CHECK_STATUS_PTHREAD("pthread_mutex_lock[3]");
++
++#ifdef __sgi
++    lock_renew_cond(thelock);
++#endif
+ 
+     thelock->locked = 0;
+ 
+diff -ruN a/configure b/configure
+--- a/configure	2026-10-25 12:12:00
++++ b/configure	2026-11-25 12:00:07
+@@ -3923,7 +3923,15 @@
+ printf "%s\n" "#define _DARWIN_C_SOURCE 1" >>confdefs.h
+ 
+ 
++# Kept from the SGUG 3.7 port. Note that IRIX <standards.h> ignores it while
++# _XOPEN_SOURCE is defined. Do NOT drop _XOPEN_SOURCE to get _SGIAPI: that
++# silently selects pre-XPG5 snprintf (wrong return value), 2-argument wcstok,
++# and pre-XPG socket calls. Missing declarations are added in pyport.h instead.
+ 
++printf "%s\n" "#define _SGI_SOURCE 1" >>confdefs.h
++
++
++
+ define_xopen_source=yes
+ 
+ # Arguments passed to configure.
+@@ -7732,6 +7740,16 @@
+       BLDLIBRARY='-L. -lpython$(LDVERSION)'
+       DLLLIBRARY='libpython$(LDVERSION).dll'
+       ;;
++    irix*|IRIX*)
++      LDLIBRARY='libpython$(LDVERSION).so'
++      BLDLIBRARY='-Wl,-R,$(LIBDIR) -L. -lpython$(LDVERSION)'
++      RUNSHARED=LD_LIBRARYN32_PATH=`pwd`${LD_LIBRARYN32_PATH:+:${LD_LIBRARYN32_PATH}}
++      INSTSONAME="$LDLIBRARY".$SOVERSION
++      if test "$with_pydebug" != yes
++      then
++        PY3LIBRARY=libpython3.so
++      fi
++      ;;
+     SunOS*)
+       LDLIBRARY='libpython$(LDVERSION).so'
+       BLDLIBRARY='-Wl,-R,$(LIBDIR) -L. -lpython$(LDVERSION)'
+@@ -13708,6 +13726,10 @@
+ 		BLDSHARED="Modules/ld_so_aix \$(CC) -bI:Modules/python.exp"
+ 		LDSHARED="\$(LIBPL)/ld_so_aix \$(CC) -bI:\$(LIBPL)/python.exp"
+ 		;;
++        irix*|IRIX*)
++		LDSHARED='$(CC) -shared'
++		LDCXXSHARED='$(CXX) -shared'
++		;;
+ 	SunOS/5*)
+ 		if test "$ac_cv_gcc_compat" = "yes" ; then
+ 			LDSHARED='$(CC) -shared'
+@@ -26410,13 +26432,13 @@
+       #include <sys/stat.h>
+ 
+       int main(void) {
+-        sem_t *a = sem_open("/autoconf", O_CREAT, S_IRUSR|S_IWUSR, 0);
++        sem_t *a = sem_open("/tmp/autoconf", O_CREAT, S_IRUSR|S_IWUSR, 0);
+         if (a == SEM_FAILED) {
+           perror("sem_open");
+           return 1;
+         }
+         sem_close(a);
+-        sem_unlink("/autoconf");
++        sem_unlink("/tmp/autoconf");
+         return 0;
+       }
+ 
+@@ -26469,7 +26491,7 @@
+       #include <sys/stat.h>
+ 
+       int main(void){
+-        sem_t *a = sem_open("/autocftw", O_CREAT, S_IRUSR|S_IWUSR, 0);
++        sem_t *a = sem_open("/tmp/autocftw", O_CREAT, S_IRUSR|S_IWUSR, 0);
+         int count;
+         int res;
+         if(a==SEM_FAILED){
+@@ -26479,7 +26501,7 @@
+         }
+         res = sem_getvalue(a, &count);
+         sem_close(a);
+-        sem_unlink("/autocftw");
++        sem_unlink("/tmp/autocftw");
+         return res==-1 ? 1 : 0;
+       }
+ 
+diff -ruN a/configure.ac b/configure.ac
+--- a/configure.ac	2026-10-25 12:12:00
++++ b/configure.ac	2026-11-25 11:59:58
+@@ -277,7 +277,13 @@
+ AC_DEFINE([_DARWIN_C_SOURCE], [1],
+           [Define on Darwin to activate all library features])
+ 
++# Kept from the SGUG 3.7 port. Note that IRIX <standards.h> ignores it while
++# _XOPEN_SOURCE is defined. Do NOT drop _XOPEN_SOURCE to get _SGIAPI: that
++# silently selects pre-XPG5 snprintf (wrong return value), 2-argument wcstok,
++# and pre-XPG socket calls. Missing declarations are added in pyport.h instead.
++AC_DEFINE(_SGI_SOURCE, 1, [Define on IRIX to activate all library features])
+ 
++
+ define_xopen_source=yes
+ 
+ # Arguments passed to configure.
+@@ -1577,6 +1583,16 @@
+       BLDLIBRARY='-L. -lpython$(LDVERSION)'
+       DLLLIBRARY='libpython$(LDVERSION).dll'
+       ;;
++    irix*|IRIX*)
++      LDLIBRARY='libpython$(LDVERSION).so'
++      BLDLIBRARY='-Wl,-R,$(LIBDIR) -L. -lpython$(LDVERSION)'
++      RUNSHARED=LD_LIBRARYN32_PATH=`pwd`${LD_LIBRARYN32_PATH:+:${LD_LIBRARYN32_PATH}}
++      INSTSONAME="$LDLIBRARY".$SOVERSION
++      if test "$with_pydebug" != yes
++      then
++        PY3LIBRARY=libpython3.so
++      fi
++      ;;
+     SunOS*)
+       LDLIBRARY='libpython$(LDVERSION).so'
+       BLDLIBRARY='-Wl,-R,$(LIBDIR) -L. -lpython$(LDVERSION)'
+@@ -3499,6 +3515,10 @@
+ 		BLDSHARED="Modules/ld_so_aix \$(CC) -bI:Modules/python.exp"
+ 		LDSHARED="\$(LIBPL)/ld_so_aix \$(CC) -bI:\$(LIBPL)/python.exp"
+ 		;;
++        irix*|IRIX*)
++		LDSHARED='$(CC) -shared'
++		LDCXXSHARED='$(CXX) -shared'
++		;;
+ 	SunOS/5*)
+ 		if test "$ac_cv_gcc_compat" = "yes" ; then
+ 			LDSHARED='$(CC) -shared'
+@@ -6273,13 +6293,13 @@
+       #include <sys/stat.h>
+ 
+       int main(void) {
+-        sem_t *a = sem_open("/autoconf", O_CREAT, S_IRUSR|S_IWUSR, 0);
++        sem_t *a = sem_open("/tmp/autoconf", O_CREAT, S_IRUSR|S_IWUSR, 0);
+         if (a == SEM_FAILED) {
+           perror("sem_open");
+           return 1;
+         }
+         sem_close(a);
+-        sem_unlink("/autoconf");
++        sem_unlink("/tmp/autoconf");
+         return 0;
+       }
+     ])
+@@ -6306,7 +6326,7 @@
+       #include <sys/stat.h>
+ 
+       int main(void){
+-        sem_t *a = sem_open("/autocftw", O_CREAT, S_IRUSR|S_IWUSR, 0);
++        sem_t *a = sem_open("/tmp/autocftw", O_CREAT, S_IRUSR|S_IWUSR, 0);
+         int count;
+         int res;
+         if(a==SEM_FAILED){
+@@ -6316,7 +6336,7 @@
+         }
+         res = sem_getvalue(a, &count);
+         sem_close(a);
+-        sem_unlink("/autocftw");
++        sem_unlink("/tmp/autocftw");
+         return res==-1 ? 1 : 0;
+       }
+     ])
+diff -ruN a/pyconfig.h.in b/pyconfig.h.in
+--- a/pyconfig.h.in	2026-10-25 12:12:00
++++ b/pyconfig.h.in	2026-11-25 12:00:08
+@@ -2059,6 +2059,9 @@
+ /* Define to force use of thread-safe errno, h_errno, and other functions */
+ #undef _REENTRANT
+ 
++/* Define on IRIX to activate all library features */
++#undef _SGI_SOURCE
++
+ /* Define to 1 if you want to emulate getpid() on WASI */
+ #undef _WASI_EMULATED_GETPID
+ 
